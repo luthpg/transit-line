@@ -1,3 +1,4 @@
+import type { KVNamespace } from '@cloudflare/workers-types';
 import type {
   ClientConfig,
   messagingApi,
@@ -15,12 +16,13 @@ const handleEvent = async (
   client: messagingApi.MessagingApiClient,
   recipientId: string,
   webUiUrl: string,
+  kv: KVNamespace,
 ) => {
   if (event.type !== 'message' || event.message.type !== 'text') {
     return Promise.resolve(null);
   }
 
-  let route: SearchTransitRoutesResult;
+  let route: SearchTransitRoutesResult | null = null;
   const quickReplyObject: messagingApi.QuickReply = {
     items: [
       {
@@ -34,19 +36,42 @@ const handleEvent = async (
     ],
   };
 
-  try {
-    route = JSON.parse(event.message.text);
-  } catch (e) {
-    // Not a valid JSON or other error, treat as a normal message or ignore
-    console.log('Not a route data JSON, treating as normal text.');
-    console.warn(e);
-    // Echo back for non-JSON messages
+  const text = event.message.text.trim();
+
+  const match = text.match(/\[ref:([a-zA-Z0-9_-]+)\]/);
+  if (match) {
+    const ticketId = match[1];
+    const cacheKey = `route_ticket:${ticketId}`;
+    const cachedData = await kv.get<string>(cacheKey);
+    if (cachedData) {
+      try {
+        route = JSON.parse(cachedData);
+        await kv.delete(cacheKey);
+      } catch (e) {
+        console.error('Failed to parse cached route data', e);
+      }
+    }
+  }
+
+  // フォールバック（生JSON形式のサポート）
+  if (!route) {
+    try {
+      route = JSON.parse(text);
+    } catch (e) {
+      console.log('Not a route data JSON, treating as normal text.');
+      console.warn(e);
+    }
+  }
+
+  if (!route) {
     return client.replyMessage({
       replyToken: event.replyToken,
       messages: [
         {
           type: 'text',
-          text: '経路情報を送信してください。',
+          text: match
+            ? '経路情報の有効期限が切れているか、見つかりませんでした。再度検索画面から送信してください。'
+            : '経路情報を送信してください。',
           quickReply: quickReplyObject,
         },
       ],
@@ -186,6 +211,7 @@ export const POST = createRoute(async (c) => {
             client,
             destination || RECIPIENT_USER_ID,
             WEB_UI_URL,
+            c.env.TRAIN_LINE,
           );
         }
       }),

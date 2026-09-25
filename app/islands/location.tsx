@@ -140,17 +140,30 @@ export default function LocationClient({ liffId, mock = false }: Props) {
   }, [routes]);
 
   const handlePostRoute = async () => {
+    if (!selectedRoute) return;
     setRouteLoading(true);
-    const { initLiff } = await import('@/islands/liff');
-    const { liff } = await initLiff(liffId, mock);
-    liff.sendMessages([
-      {
-        type: 'text',
-        text: JSON.stringify(selectedRoute),
-      },
-    ]);
-    setRouteLoading(false);
-    liff.closeWindow();
+    try {
+      const cacheRes = await fetch('/api/routeCache', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(selectedRoute),
+      });
+      if (!cacheRes.ok) throw new Error('キャッシュの作成に失敗しました');
+      const { ticketId } = await cacheRes.json<{ ticketId: string }>();
+
+      const { initLiff } = await import('@/islands/liff');
+      const { liff } = await initLiff(liffId, mock);
+
+      const text = `今から帰ります！\n${selectedRoute.departureTime}発 → ${selectedRoute.arrivalTime}着 見込み\n[ref:${ticketId}]`;
+
+      await liff.sendMessages([{ type: 'text', text }]);
+      liff.closeWindow();
+    } catch (e) {
+      console.error(e);
+      setError('経路の送信に失敗しました');
+    } finally {
+      setRouteLoading(false);
+    }
   };
 
   const handleSaveHomeStation = async () => {
@@ -285,7 +298,8 @@ export default function LocationClient({ liffId, mock = false }: Props) {
         </label>
         <input
           className="mb-4 border rounded-lg w-full p-4"
-          type="number"
+          type="text"
+          inputmode="numeric"
           id="walk-minutes"
           value={walkMinutes}
           onChange={(e: any) => setWalkMinutes(Number(e.currentTarget.value))}
