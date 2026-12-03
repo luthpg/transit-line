@@ -13,7 +13,7 @@ A LIFF App to notify you of the best route to get home, powered by Cloudflare Wo
 - **Transit Route Search**: Find the optimal transit route based on your current location.
 - **LINE Bot Integration**: Receive route information directly in your LINE chats.
 - **LIFF Interface**: A rich, interactive user interface within the LINE app.
-- **Customizable Settings**: Save your home station and other preferences.
+- **Customizable Settings**: Save your home station and set up notification recipients (individuals or LINE groups) via invite links without needing to know raw LINE IDs.
 
 ## 🛠️ Tech Stack
 
@@ -69,6 +69,18 @@ SBU_API_HUB_KEY = "..."
 # This can also be set in wrangler.jsonc for non-secret values
 VITE_LIFF_ID = "..."
 ```
+
+### LINE Developers Console Settings
+
+To use the destination invitation workflow for both 1-on-1 users and LINE groups, configure the following in the LINE Developers Console:
+
+1. **LIFF App Settings (LINE Login channel)**:
+   - **Endpoint URL**: `https://<your-worker-domain>/app`
+   - **Scopes**: Enable `profile`, `chat_message.write`, and `openid`.
+   - **Share target picker**: Turn **ON** to allow sharing invitation cards directly to LINE friends and groups.
+   - **Linked LINE Official Account**: Link your Messaging API Official Account to enable friendship status checks (`liff.getFriendship()`).
+2. **LINE Official Account / Messaging API Settings**:
+   - Enable **"Allow bot to join group chats"** so the bot can be invited to LINE groups and deliver notifications there.
 
 ### Running Locally
 

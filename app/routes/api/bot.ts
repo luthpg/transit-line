@@ -7,19 +7,161 @@ import type {
 } from '@line/bot-sdk';
 import { env } from 'hono/adapter';
 import { createRoute } from 'honox/factory';
+import type { DestinationType, InviteRecord } from '@/lib/invite';
 import { getDeltaOfTime } from '@/lib/utils';
 import type { SearchTransitRoutesResult } from '@/types/location';
+
+const COMPLETED_INVITE_TTL_SECONDS = 60;
+
+const handleGroupInvite = async (
+  token: string,
+  replyToken: string,
+  targetId: string,
+  destinationType: Extract<DestinationType, 'group' | 'room'>,
+  client: messagingApi.MessagingApiClient,
+  kv: KVNamespace,
+) => {
+  const inviteKey = `invite:${token}`;
+  const raw = await kv.get<string>(inviteKey);
+  if (!raw) {
+    return client.replyMessage({
+      replyToken,
+      messages: [
+        {
+          type: 'text',
+          text: '招待リンクの有効期限が切れているか、無効です。もう一度アプリから招待リンクを作成してください。',
+        },
+      ],
+    });
+  }
+
+  let record: InviteRecord;
+  try {
+    record = JSON.parse(raw) as InviteRecord;
+  } catch {
+    return client.replyMessage({
+      replyToken,
+      messages: [
+        {
+          type: 'text',
+          text: '招待情報の読み込みに失敗しました。もう一度招待リンクを作成してください。',
+        },
+      ],
+    });
+  }
+
+  if (record.status === 'completed') {
+    return client.replyMessage({
+      replyToken,
+      messages: [
+        {
+          type: 'text',
+          text: 'この招待リンクはすでに使用済みです。通知先を変更する場合は新しく招待リンクを作成してください。',
+        },
+      ],
+    });
+  }
+
+  let destinationName =
+    destinationType === 'group' ? 'LINEグループ' : '複数人トーク';
+  if (destinationType === 'group') {
+    try {
+      const summary = await client.getGroupSummary(targetId);
+      if (summary.groupName) {
+        destinationName = summary.groupName;
+      }
+    } catch (e) {
+      console.warn('Failed to fetch group summary:', e);
+    }
+  }
+
+  const completedRecord: InviteRecord = {
+    ...record,
+    status: 'completed',
+    destinationName,
+    destinationType,
+  };
+
+  await Promise.all([
+    kv.put(`user:${record.inviterUserId}:destination`, targetId),
+    kv.put(`user:${record.inviterUserId}:destinationName`, destinationName),
+    kv.put(`user:${record.inviterUserId}:destinationType`, destinationType),
+    kv.put(inviteKey, JSON.stringify(completedRecord), {
+      expirationTtl: COMPLETED_INVITE_TTL_SECONDS,
+    }),
+  ]);
+
+  return client.replyMessage({
+    replyToken,
+    messages: [
+      {
+        type: 'text',
+        text: `✅ ${record.inviterName}さんの帰宅通知先を「${destinationName}」に設定しました！`,
+      },
+    ],
+  });
+};
 
 // Event handler function
 const handleEvent = async (
   event: WebhookEvent,
   client: messagingApi.MessagingApiClient,
-  recipientId: string,
+  fallbackRecipientId: string,
   webUiUrl: string,
   kv: KVNamespace,
 ) => {
+  if (event.type === 'join') {
+    return client.replyMessage({
+      replyToken: event.replyToken,
+      messages: [
+        {
+          type: 'text',
+          text: 'ご招待ありがとうございます！\nこのグループを帰宅通知先に設定する場合は、アプリで作成した招待リンクをこのグループに共有して開いてください。',
+        },
+      ],
+    });
+  }
+
   if (event.type !== 'message' || event.message.type !== 'text') {
     return Promise.resolve(null);
+  }
+
+  const text = event.message.text.trim();
+  const isGroupOrRoom =
+    event.source.type === 'group' || event.source.type === 'room';
+
+  const inviteMatch = text.match(/\[invite:([a-zA-Z0-9_-]+)\]/);
+  if (inviteMatch) {
+    const token = inviteMatch[1];
+    if (event.source.type === 'group') {
+      return handleGroupInvite(
+        token,
+        event.replyToken,
+        event.source.groupId,
+        'group',
+        client,
+        kv,
+      );
+    }
+    if (event.source.type === 'room') {
+      return handleGroupInvite(
+        token,
+        event.replyToken,
+        event.source.roomId,
+        'room',
+        client,
+        kv,
+      );
+    }
+    return client.replyMessage({
+      replyToken: event.replyToken,
+      messages: [
+        {
+          type: 'text',
+          text: '通知先の設定は、招待メッセージ内のリンクをタップして進めてください。',
+        },
+      ],
+    });
   }
 
   let route: SearchTransitRoutesResult | null = null;
@@ -35,8 +177,6 @@ const handleEvent = async (
       },
     ],
   };
-
-  const text = event.message.text.trim();
 
   const match = text.match(/\[ref:([a-zA-Z0-9_-]+)\]/);
   if (match) {
@@ -56,7 +196,10 @@ const handleEvent = async (
   // フォールバック（生JSON形式のサポート）
   if (!route) {
     try {
-      route = JSON.parse(text);
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === 'object' && 'from' in parsed) {
+        route = parsed as SearchTransitRoutesResult;
+      }
     } catch (e) {
       console.log('Not a route data JSON, treating as normal text.');
       console.warn(e);
@@ -64,6 +207,9 @@ const handleEvent = async (
   }
 
   if (!route) {
+    if (isGroupOrRoom && !match) {
+      return Promise.resolve(null);
+    }
     return client.replyMessage({
       replyToken: event.replyToken,
       messages: [
@@ -72,6 +218,25 @@ const handleEvent = async (
           text: match
             ? '経路情報の有効期限が切れているか、見つかりませんでした。再度検索画面から送信してください。'
             : '経路情報を送信してください。',
+          quickReply: quickReplyObject,
+        },
+      ],
+    });
+  }
+
+  const senderUserId = event.source.userId;
+  const destination = senderUserId
+    ? await kv.get<string>(`user:${senderUserId}:destination`)
+    : null;
+  const recipientId = destination || fallbackRecipientId;
+
+  if (!recipientId) {
+    return client.replyMessage({
+      replyToken: event.replyToken,
+      messages: [
+        {
+          type: 'text',
+          text: '通知先が設定されていません。検索画面の「通知先設定」から招待リンクを送って設定してください。',
           quickReply: quickReplyObject,
         },
       ],
@@ -202,18 +367,13 @@ export const POST = createRoute(async (c) => {
   try {
     await Promise.all(
       webhookBody.events.map(async (event) => {
-        if (event?.source?.userId) {
-          const destination = await c.env.TRAIN_LINE.get<string>(
-            `user:${event.source.userId}:destination`,
-          );
-          await handleEvent(
-            event,
-            client,
-            destination || RECIPIENT_USER_ID,
-            WEB_UI_URL,
-            c.env.TRAIN_LINE,
-          );
-        }
+        await handleEvent(
+          event,
+          client,
+          RECIPIENT_USER_ID || '',
+          WEB_UI_URL || '',
+          c.env.TRAIN_LINE,
+        );
       }),
     );
   } catch (err) {
