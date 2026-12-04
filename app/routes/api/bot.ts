@@ -1,17 +1,123 @@
 import type { KVNamespace } from '@cloudflare/workers-types';
 import type {
   ClientConfig,
+  EventSource,
   messagingApi,
   WebhookEvent,
   WebhookRequestBody,
 } from '@line/bot-sdk';
 import { env } from 'hono/adapter';
 import { createRoute } from 'honox/factory';
-import type { DestinationType, InviteRecord } from '@/lib/invite';
+import {
+  type DestinationType,
+  type InviteRecord,
+  inferDestinationTypeFromId,
+} from '@/lib/invite';
 import { getDeltaOfTime } from '@/lib/utils';
 import type { SearchTransitRoutesResult } from '@/types/location';
 
 const COMPLETED_INVITE_TTL_SECONDS = 60;
+
+const resolveSenderName = async (
+  source: EventSource,
+  client: messagingApi.MessagingApiClient,
+): Promise<string | null> => {
+  const userId = source.userId;
+  if (!userId) return null;
+
+  if (source.type === 'group') {
+    try {
+      const profile = await client.getGroupMemberProfile(
+        source.groupId,
+        userId,
+      );
+      if (profile.displayName) return profile.displayName;
+    } catch (e) {
+      console.warn('Failed to fetch group member profile:', e);
+    }
+  } else if (source.type === 'room') {
+    try {
+      const profile = await client.getRoomMemberProfile(source.roomId, userId);
+      if (profile.displayName) return profile.displayName;
+    } catch (e) {
+      console.warn('Failed to fetch room member profile:', e);
+    }
+  }
+
+  try {
+    const profile = await client.getProfile(userId);
+    return profile.displayName || null;
+  } catch (e) {
+    console.warn('Failed to fetch sender profile:', e);
+    return null;
+  }
+};
+
+const resolveRecipientSalutation = async (
+  recipientId: string,
+  destinationType: DestinationType,
+  savedDestinationName: string | null,
+  client: messagingApi.MessagingApiClient,
+): Promise<string | null> => {
+  if (destinationType === 'room') {
+    return '皆さま';
+  }
+
+  if (destinationType === 'group') {
+    try {
+      const summary = await client.getGroupSummary(recipientId);
+      if (summary.groupName) {
+        return `${summary.groupName}の皆さま`;
+      }
+    } catch (e) {
+      console.warn('Failed to fetch recipient group summary:', e);
+    }
+    if (savedDestinationName && savedDestinationName !== 'LINEグループ') {
+      return `${savedDestinationName}の皆さま`;
+    }
+    return '皆さま';
+  }
+
+  try {
+    const profile = await client.getProfile(recipientId);
+    if (profile.displayName) {
+      return `${profile.displayName}様`;
+    }
+  } catch (e) {
+    console.warn('Failed to fetch recipient profile:', e);
+  }
+  if (savedDestinationName) {
+    return `${savedDestinationName}様`;
+  }
+  return null;
+};
+
+const formatPushMessageText = (
+  route: SearchTransitRoutesResult,
+  recipientSalutation: string | null,
+  senderName: string | null,
+): string => {
+  const headerLines: string[] = [];
+  if (recipientSalutation) {
+    headerLines.push(recipientSalutation, '');
+  }
+  headerLines.push(
+    senderName ? `以下、${senderName}様からご伝言です` : '以下、ご伝言です',
+  );
+
+  let text = `${headerLines.join('\n')}
+
+${route.to + route.arrivalTime}見込み
+
+* ${route.from + route.departureTime}発
+  乗換${route.transferCount}回${route.platformData.length ? `\n  ${route.platformData[0].lineName}` : ''}`;
+
+  if (route.hasDelay) {
+    text += '\n▲▽遅延情報あり▽▲';
+  }
+
+  return text;
+};
 
 const handleGroupInvite = async (
   token: string,
@@ -225,9 +331,13 @@ const handleEvent = async (
   }
 
   const senderUserId = event.source.userId;
-  const destination = senderUserId
-    ? await kv.get<string>(`user:${senderUserId}:destination`)
-    : null;
+  const [destination, savedDestinationName, savedDestinationType] = senderUserId
+    ? await Promise.all([
+        kv.get<string>(`user:${senderUserId}:destination`),
+        kv.get<string>(`user:${senderUserId}:destinationName`),
+        kv.get<DestinationType>(`user:${senderUserId}:destinationType`),
+      ])
+    : [null, null, null];
   const recipientId = destination || fallbackRecipientId;
 
   if (!recipientId) {
@@ -243,19 +353,27 @@ const handleEvent = async (
     });
   }
 
+  const resolvedDestinationType: DestinationType =
+    (destination ? savedDestinationType : null) ||
+    inferDestinationTypeFromId(recipientId);
+  const fallbackSavedName = destination ? savedDestinationName : null;
+
   try {
     // 1. Format and send the push message
-    let pushMessageText = `りか様
-
-以下、りゅーと様からご伝言です
-
-${route.to + route.arrivalTime}見込み
-
-* ${route.from + route.departureTime}発
-  乗換${route.transferCount}回${route.platformData.length ? `\n  ${route.platformData[0].lineName}` : ''}`;
-    if (route.hasDelay) {
-      pushMessageText += '\n▲▽遅延情報あり▽▲';
-    }
+    const [recipientSalutation, senderName] = await Promise.all([
+      resolveRecipientSalutation(
+        recipientId,
+        resolvedDestinationType,
+        fallbackSavedName,
+        client,
+      ),
+      resolveSenderName(event.source, client),
+    ]);
+    const pushMessageText = formatPushMessageText(
+      route,
+      recipientSalutation,
+      senderName,
+    );
     const pushMessage = {
       type: 'text' as const,
       text: pushMessageText,
